@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "comment-meta",
+  "kind": "plugin",
+  "name": "Commenter Geo & Device",
+  "version": "1.0.0",
+  "author": "openRin",
+  "description": "Display commenter region, OS, and browser on public comments (never exposing IPs publicly), with configurable admin IP retention and GDPR notice",
+  "i18n": {
+    "en": {
+      "name": "Commenter Geo & Device",
+      "description": "Display commenter region, OS, and browser on public comments (never exposing IPs publicly), with configurable admin IP retention and GDPR notice"
+    },
+    "zh-CN": {
+      "name": "评论者属地与设备",
+      "description": "在公开评论区展示评论者属地、操作系统与浏览器（绝不公开暴露 IP），后台支持可选 IP 留存策略、GDPR 风险提示与一键清理"
+    },
+    "zh-TW": {
+      "name": "評論者屬地與裝置",
+      "description": "在公開評論區顯示評論者屬地、作業系統與瀏覽器（絕不公開暴露 IP），後台支援可選 IP 留存策略、GDPR 風險提示與一鍵清理"
+    },
+    "ja": {
+      "name": "コメント地域・端末情報",
+      "description": "公開コメントに地域・OS・ブラウザを表示し（IPは非公開）、管理画面で任意のIP保持設定・GDPR注意喚起・一括消去を提供します"
+    }
+  },
+  "defaultEnabled": true,
+  "server": "./src/server.ts",
+  "ssr": "./src/ssr.tsx",
+  "admin": "./src/admin.ts",
+  "styles": "./src/styles.less",
+  "migrations": "./src/migrations.ts",
+  "serverCapabilities": {
+    "routes": ["/v1/admin/comment-meta"],
+    "services": ["db", "router"],
+    "events": [
+      "comment:after-create",
+      "comments:hydrate-batch-plan",
+      "comment:after-delete",
+      "comment:after-batch"
+    ]
+  }
+}
