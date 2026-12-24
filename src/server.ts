@@ -14,7 +14,7 @@ import { parseClientDevice } from "./lib/ua-parser.ts";
 import {
   COMMENT_META_MIGRATIONS,
   COMMENT_META_OWNED_TABLES,
-  ensureCommentMetaTables,
+  hasCommentMetaTable,
   withCommentMetaSchema,
 } from "./migrations.ts";
 import { registerCommentMetaServerErrors } from "./server/errors.ts";
@@ -95,7 +95,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
       ];
       if (uniqueIds.length === 0) return;
 
-      await ensureCommentMetaTables(payload.db);
+      if (!(await hasCommentMetaTable(payload.db))) return;
       const chunks = chunkArray(uniqueIds, 80);
       payload.statements.push(
         payload.db

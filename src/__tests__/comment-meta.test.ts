@@ -16,12 +16,33 @@ import { ensureCommentMetaTables } from "../migrations.ts";
 import commentMetaServerPlugin from "../server.ts";
 import commentMetaSsrPlugin from "../ssr.tsx";
 
-function createD1FromSqlite(sqlite: Database) {
+const DDL_OR_WRITE_RE = /^\s*(CREATE|ALTER|DROP|PRAGMA|INSERT|UPDATE|DELETE|REPLACE)\b/i;
+
+function createD1FromSqlite(
+  sqlite: Database,
+  options?: {
+    executedSql?: string[];
+    isReadOnly?: () => boolean;
+  },
+) {
+  const assertWritable = (sql: string) => {
+    options?.executedSql?.push(sql);
+    if (options?.isReadOnly?.() && DDL_OR_WRITE_RE.test(sql)) {
+      throw new Error("D1_ERROR: daily row write limit exceeded");
+    }
+  };
   const wrap = (sql: string, args: unknown[] = []) => ({
     bind: (...next: unknown[]) => wrap(sql, next),
-    all: async () => ({ results: sqlite.prepare(sql).all(...(args as never[])) }),
-    first: async () => sqlite.prepare(sql).get(...(args as never[])) ?? null,
+    all: async () => {
+      assertWritable(sql);
+      return { results: sqlite.prepare(sql).all(...(args as never[])) };
+    },
+    first: async () => {
+      assertWritable(sql);
+      return sqlite.prepare(sql).get(...(args as never[])) ?? null;
+    },
     run: async () => {
+      assertWritable(sql);
       const info = sqlite.prepare(sql).run(...(args as never[]));
       return { meta: { changes: info.changes } };
     },
@@ -36,14 +57,14 @@ function createD1FromSqlite(sqlite: Database) {
   };
 }
 
-function setupDb() {
+function setupDb(options?: { executedSql?: string[]; isReadOnly?: () => boolean }) {
   const sqlite = new Database(":memory:");
   sqlite.exec(`
     CREATE TABLE entries (id INTEGER PRIMARY KEY, password_hash TEXT);
     CREATE TABLE comments (id INTEGER PRIMARY KEY, entry_id INTEGER, status TEXT);
     CREATE TABLE site_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, is_public INTEGER DEFAULT 0, updated_at TEXT);
   `);
-  const d1 = createD1FromSqlite(sqlite);
+  const d1 = createD1FromSqlite(sqlite, options);
   return { sqlite, d1 };
 }
 
@@ -293,5 +314,194 @@ describe("plugin-comment-meta", () => {
       c: number;
     };
     expect(remaining.c).toBe(0);
+  });
+
+  test("comments:hydrate-batch-plan executes zero DDL/writes when table exists and caches sqlite_master check", async () => {
+    const executedSql: string[] = [];
+    const { sqlite, d1 } = setupDb({
+      executedSql,
+      isReadOnly: () => true,
+    });
+    sqlite.exec(`
+      CREATE TABLE comment_client_meta (
+        comment_id INTEGER PRIMARY KEY NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        os TEXT,
+        browser TEXT,
+        country TEXT,
+        region TEXT,
+        city TEXT,
+        ip_display TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO entries (id, password_hash) VALUES (10, NULL);
+      INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved');
+      INSERT INTO comment_client_meta (comment_id, os, browser, country, region, city, ip_display, created_at)
+      VALUES (1, 'macOS', 'Chrome', 'JP', 'Tokyo', 'Shibuya', '203.0.113.*', '2026-01-01T00:00:00.000Z');
+    `);
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    type Applier = (
+      res: ReadonlyArray<{ results?: unknown[] }>,
+      off: number,
+      items: Array<Record<string, unknown>>,
+    ) => number;
+
+    const stmts1: unknown[] = [];
+    const appliers1: Applier[] = [];
+    const stmts2: unknown[] = [];
+    const appliers2: Applier[] = [];
+
+    // Concurrent calls on an uncached DB coalesce to a single sqlite_master query and 0 DDL/writes.
+    await Promise.all([
+      kernel.events.serial("comments:hydrate-batch-plan", {
+        db: d1 as never,
+        scope: "public",
+        commentIds: [1],
+        statements: stmts1,
+        applyResults: appliers1,
+      }),
+      kernel.events.serial("comments:hydrate-batch-plan", {
+        db: d1 as never,
+        scope: "public",
+        commentIds: [1],
+        statements: stmts2,
+        applyResults: appliers2,
+      }),
+    ]);
+
+    expect(executedSql.filter((sql) => DDL_OR_WRITE_RE.test(sql))).toEqual([]);
+    expect(executedSql.filter((sql) => sql.includes("sqlite_master")).length).toBe(1);
+    expect(stmts1.length).toBe(2);
+    expect(stmts2.length).toBe(2);
+
+    const res1 = await d1.batch(stmts1 as never);
+    const items1: Array<Record<string, unknown>> = [{ id: 1 }];
+    appliers1[0]!(res1, 0, items1);
+    expect(items1[0]?.meta).toEqual([
+      { key: "geo", label: "Shibuya, JP", title: "JP · Tokyo · Shibuya" },
+      { key: "os", label: "macOS" },
+      { key: "browser", label: "Chrome" },
+    ]);
+
+    // Subsequent read on cached DB executes 0 sqlite_master queries and 0 DDL/writes.
+    const sqlCountBeforeCachedRead = executedSql.length;
+    const stmts3: unknown[] = [];
+    const appliers3: Applier[] = [];
+    await kernel.events.serial("comments:hydrate-batch-plan", {
+      db: d1 as never,
+      scope: "public",
+      commentIds: [1],
+      statements: stmts3,
+      applyResults: appliers3,
+    });
+
+    expect(executedSql.slice(sqlCountBeforeCachedRead)).toEqual([]);
+    const res3 = await d1.batch(stmts3 as never);
+    const items3: Array<Record<string, unknown>> = [{ id: 1 }];
+    appliers3[0]!(res3, 0, items3);
+    expect(items3[0]?.meta).toEqual([
+      { key: "geo", label: "Shibuya, JP", title: "JP · Tokyo · Shibuya" },
+      { key: "os", label: "macOS" },
+      { key: "browser", label: "Chrome" },
+    ]);
+  });
+
+  test("comments:hydrate-batch-plan executes zero DDL on unmigrated DB and hydrates once write creates table", async () => {
+    let readOnly = true;
+    const executedSql: string[] = [];
+    const { sqlite, d1 } = setupDb({
+      executedSql,
+      isReadOnly: () => readOnly,
+    });
+    sqlite.exec(`
+      INSERT INTO entries (id, password_hash) VALUES (10, NULL);
+      INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved');
+    `);
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    // Table does not exist yet: read path must execute 0 DDL and return cleanly.
+    const unmigratedStmts: unknown[] = [];
+    const unmigratedAppliers: Array<
+      (
+        res: ReadonlyArray<{ results?: unknown[] }>,
+        off: number,
+        items: Array<Record<string, unknown>>,
+      ) => number
+    > = [];
+    await kernel.events.serial("comments:hydrate-batch-plan", {
+      db: d1 as never,
+      scope: "public",
+      commentIds: [1],
+      statements: unmigratedStmts,
+      applyResults: unmigratedAppliers,
+    });
+    expect(unmigratedStmts).toEqual([]);
+    expect(unmigratedAppliers).toEqual([]);
+    expect(executedSql.filter((sql) => DDL_OR_WRITE_RE.test(sql))).toEqual([]);
+
+    // Write path creates comment_client_meta via ensureCommentMetaTables and marks DB present.
+    readOnly = false;
+    await kernel.events.parallel("comment:after-create", {
+      db: d1 as never,
+      commentId: 1,
+      source: "public",
+      request: {
+        ip: "203.0.113.88",
+        headers: {
+          "sec-ch-ua-platform": '"macOS"',
+          "sec-ch-ua": '"Google Chrome";v="130"',
+        } as Record<string, string>,
+        cf: { country: "JP", region: "Tokyo", city: "Shibuya" },
+        header(name: string) {
+          return (this.headers as Record<string, string>)[name.toLowerCase()];
+        },
+      },
+    });
+
+    // Switch back to read-only guard: hydrate-batch-plan must execute 0 DDL, 0 sqlite_master, and hydrate meta.
+    readOnly = true;
+    const sqlCountBeforeRead = executedSql.length;
+    const migratedStmts: unknown[] = [];
+    const migratedAppliers: Array<
+      (
+        res: ReadonlyArray<{ results?: unknown[] }>,
+        off: number,
+        items: Array<Record<string, unknown>>,
+      ) => number
+    > = [];
+    await kernel.events.serial("comments:hydrate-batch-plan", {
+      db: d1 as never,
+      scope: "public",
+      commentIds: [1],
+      statements: migratedStmts,
+      applyResults: migratedAppliers,
+    });
+
+    expect(executedSql.slice(sqlCountBeforeRead)).toEqual([]);
+    expect(migratedStmts.length).toBe(2);
+    const res = await d1.batch(migratedStmts as never);
+    const items: Array<Record<string, unknown>> = [{ id: 1 }];
+    migratedAppliers[0]!(res, 0, items);
+    expect(items[0]?.meta).toEqual([
+      { key: "geo", label: "Shibuya, JP", title: "JP · Tokyo · Shibuya" },
+      { key: "os", label: "macOS" },
+      { key: "browser", label: "Chrome" },
+    ]);
   });
 });
