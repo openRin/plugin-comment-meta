@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useAdminI18n } from "@openrin/admin-runtime";
 import { computed } from "vue";
+import type {} from "../i18n/index.ts";
 import { COMMENT_META_PLUGIN_ID, type CommentAdminMetaPayload } from "../lib/types.ts";
 
 const props = defineProps<{
@@ -23,7 +24,7 @@ const ipDisplay = computed<string | null>(() => {
   <span
     v-if="ipDisplay"
     class="rin-comment-meta-admin-ip"
-    :title="t('commentMeta.adminIpTooltip' as never)"
+    :title="t('commentMeta.adminIpTooltip')"
   >
     IP {{ ipDisplay }}
   </span>

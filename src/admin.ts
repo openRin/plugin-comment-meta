@@ -20,6 +20,21 @@ export const commentMetaAdminPlugin = defineAdminPlugin({
         id: "comment-meta-settings",
         component: CommentMetaSettingsSection,
         order: 36,
+        titleKey: "commentMeta.title",
+        group: "content",
+        keywords: [
+          "comment",
+          "comments",
+          "geo",
+          "location",
+          "ip",
+          "ua",
+          "device",
+          "browser",
+          "os",
+          "privacy",
+          "gdpr",
+        ],
       }),
     );
     ctx.onDispose(

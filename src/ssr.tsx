@@ -1,24 +1,40 @@
 import { defineSsrPlugin, type SsrRegistryService } from "@openrin/plugin-kernel/ssr";
+import { getActiveReadTraceDeps, traceJsonSettingRead } from "@openrin/server/input-provenance";
 import {
   buildPublicCommentMetaItems,
   COMMENT_META_EXTRAS_KEY,
   COMMENT_META_SETTING_KEY,
+  COMMENT_META_TABLE_PROVENANCE,
   type CommentClientMetaRow,
   type CommentMetaItem,
   parseCommentMetaConfigJson,
 } from "./lib/types.ts";
 
+interface OptionalCacheService {
+  registerTableProvenance?(rule: typeof COMMENT_META_TABLE_PROVENANCE): () => void;
+}
+
 export const commentMetaSsrPlugin = defineSsrPlugin({
   id: "comment-meta",
-  inject: ["ssr"],
+  inject: { required: ["ssr"], optional: ["cache"] },
   apply(ctx) {
     const ssr = ctx.require("ssr") as SsrRegistryService;
+
+    if (typeof ctx.inject === "function") {
+      ctx.inject(["cache"], (cacheCtx) => {
+        const cache = cacheCtx.require("cache") as OptionalCacheService | undefined;
+        if (cache?.registerTableProvenance) {
+          cacheCtx.onDispose(cache.registerTableProvenance(COMMENT_META_TABLE_PROVENANCE));
+        }
+      });
+    }
 
     ctx.onDispose(
       ssr.extendPageBatch("entry", ({ db, params }) => {
         const subQuery = typeof params.subQuery === "string" ? params.subQuery : undefined;
         const bindArgs = Array.isArray(params.bindArgs) ? params.bindArgs : undefined;
         if (!subQuery || !bindArgs) return null;
+        const traceDeps = getActiveReadTraceDeps(db);
 
         return {
           statements: [
@@ -34,7 +50,11 @@ export const commentMetaSsrPlugin = defineSsrPlugin({
           ],
           parse(results, state) {
             const cfgRow = results[0]?.results?.[0] as { value_json?: string } | undefined;
-            const config = parseCommentMetaConfigJson(cfgRow?.value_json);
+            const config = traceJsonSettingRead(
+              COMMENT_META_SETTING_KEY,
+              parseCommentMetaConfigJson(cfgRow?.value_json),
+              traceDeps,
+            );
             const rows = (results[1]?.results ?? []) as unknown as CommentClientMetaRow[];
             if (rows.length === 0) return;
 

@@ -1,9 +1,12 @@
 import { chunkArray } from "@openrin/db";
 import { defineServerPlugin } from "@openrin/plugin-kernel/server";
+import { isD1ReadOnlyOrQuotaError } from "@openrin/server/errors";
+import { getActiveReadTraceDeps, traceJsonSettingRead } from "@openrin/server/input-provenance";
 import {
   buildPublicCommentMetaItems,
   COMMENT_META_PLUGIN_ID,
   COMMENT_META_SETTING_KEY,
+  COMMENT_META_TABLE_PROVENANCE,
   type CommentAdminMetaPayload,
   type CommentClientMetaRow,
   type CommentMetaItem,
@@ -48,12 +51,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
     ctx.inject(["cache"], (cacheCtx) => {
       const cache = cacheCtx.require("cache");
       if (cache.registerTableProvenance) {
-        cacheCtx.onDispose(
-          cache.registerTableProvenance({
-            table: "comment_client_meta",
-            entityTagPrefix: "comments",
-          }),
-        );
+        cacheCtx.onDispose(cache.registerTableProvenance(COMMENT_META_TABLE_PROVENANCE));
       }
     });
 
@@ -69,14 +67,22 @@ export const commentMetaServerPlugin = defineServerPlugin({
       const ipDisplay = formatStoredIp(payload.request.ip, config.adminIpMode);
       const nowIso = new Date().toISOString();
 
-      await withCommentMetaSchema(targetDb, async () => {
-        await targetDb
-          .prepare(
-            "INSERT INTO comment_client_meta (comment_id, os, browser, country, region, city, ip_display, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(comment_id) DO UPDATE SET os = excluded.os, browser = excluded.browser, country = excluded.country, region = excluded.region, city = excluded.city, ip_display = excluded.ip_display",
-          )
-          .bind(payload.commentId, os, browser, country, region, city, ipDisplay, nowIso)
-          .run();
-      });
+      try {
+        await withCommentMetaSchema(targetDb, async () => {
+          await targetDb
+            .prepare(
+              "INSERT INTO comment_client_meta (comment_id, os, browser, country, region, city, ip_display, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(comment_id) DO UPDATE SET os = excluded.os, browser = excluded.browser, country = excluded.country, region = excluded.region, city = excluded.city, ip_display = excluded.ip_display",
+            )
+            .bind(payload.commentId, os, browser, country, region, city, ipDisplay, nowIso)
+            .run();
+        });
+      } catch (err) {
+        if (isD1ReadOnlyOrQuotaError(err)) {
+          console.warn("[comment-meta] skipping metadata write due to D1 quota/read-only:", err);
+          return;
+        }
+        throw err;
+      }
 
       if (payload.comment) {
         const publicItems = buildPublicCommentMetaItems(
@@ -120,9 +126,14 @@ export const commentMetaServerPlugin = defineServerPlugin({
       }
 
       const stmtCount = 1 + chunks.length;
+      const traceDeps = getActiveReadTraceDeps(payload.db);
       payload.applyResults.push((results, offset, comments) => {
         const cfgRow = results[offset]?.results?.[0] as { value_json?: string } | undefined;
-        const config = parseCommentMetaConfigJson(cfgRow?.value_json);
+        const config = traceJsonSettingRead(
+          COMMENT_META_SETTING_KEY,
+          parseCommentMetaConfigJson(cfgRow?.value_json),
+          traceDeps,
+        );
         const byId = new Map<number, CommentClientMetaRow>();
 
         for (let i = 1; i < stmtCount; i++) {
