@@ -4,6 +4,14 @@ export const COMMENT_META_PLUGIN_ID = "comment-meta" as const;
 export const COMMENT_META_SETTING_KEY = "comment_meta.config" as const;
 export const COMMENT_META_EXTRAS_KEY = "commentMetaById" as const;
 
+export const COMMENT_META_TABLE_PROVENANCE = {
+  table: "comment_client_meta",
+  entityTagPrefix: "comments",
+  entityIdColumns: ["comment_id"],
+  publicColumns: ["os", "browser", "country", "region", "city"],
+  privateFallback: true,
+} as const;
+
 export const LOCATION_GRANULARITIES = ["off", "country", "region", "city"] as const;
 export type LocationGranularity = (typeof LOCATION_GRANULARITIES)[number];
 

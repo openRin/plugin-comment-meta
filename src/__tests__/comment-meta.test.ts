@@ -1,11 +1,20 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { Router } from "@openrin/contracts/router";
 import { createKernel } from "@openrin/plugin-kernel";
+import {
+  createWriteProvenanceTracker,
+  recordWriteForStatement,
+  registerTableProvenance,
+  resetProvenanceRegistry,
+  wrapD1ForReadTrace,
+} from "@openrin/server/input-provenance";
 import {
   buildPublicCommentMetaItems,
   COMMENT_META_EXTRAS_KEY,
   COMMENT_META_PLUGIN_ID,
   COMMENT_META_SETTING_KEY,
+  COMMENT_META_TABLE_PROVENANCE,
   type CommentMetaConfig,
   DEFAULT_COMMENT_META_CONFIG,
   formatStoredIp,
@@ -13,6 +22,8 @@ import {
 } from "../lib/types.ts";
 import { parseClientDevice } from "../lib/ua-parser.ts";
 import { ensureCommentMetaTables } from "../migrations.ts";
+import { createCommentMetaRoutes } from "../server/routes.ts";
+import { readCommentMetaConfig, writeCommentMetaConfig } from "../server/storage.ts";
 import commentMetaServerPlugin from "../server.ts";
 import commentMetaSsrPlugin from "../ssr.tsx";
 
@@ -503,5 +514,236 @@ describe("plugin-comment-meta", () => {
       { key: "os", label: "macOS" },
       { key: "browser", label: "Chrome" },
     ]);
+  });
+
+  test("writeCommentMetaConfig skips D1 write and cache.epoch bump when JSON is unchanged", async () => {
+    const executedSql: string[] = [];
+    const { sqlite, d1 } = setupDb({ executedSql });
+    const initial: CommentMetaConfig = {
+      locationGranularity: "region",
+      showOs: true,
+      showBrowser: false,
+      adminIpMode: "off",
+    };
+
+    await writeCommentMetaConfig(d1 as never, initial);
+    const writesAfterFirst = executedSql.filter((sql) => DDL_OR_WRITE_RE.test(sql)).length;
+    expect(writesAfterFirst).toBe(2); // site_settings upsert + cache.epoch bump
+
+    const epochBefore = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = 'cache.epoch'")
+      .get() as { value_json: string } | null;
+
+    // Saving identical config (even with different key order) must be a no-op.
+    const sqlCountBeforeNoop = executedSql.length;
+    await writeCommentMetaConfig(d1 as never, {
+      adminIpMode: "off",
+      showBrowser: false,
+      showOs: true,
+      locationGranularity: "region",
+    });
+    expect(
+      executedSql.slice(sqlCountBeforeNoop).filter((sql) => DDL_OR_WRITE_RE.test(sql)),
+    ).toEqual([]);
+    const epochAfterNoop = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = 'cache.epoch'")
+      .get() as { value_json: string } | null;
+    expect(epochAfterNoop?.value_json).toBe(epochBefore?.value_json);
+
+    // Changing a field writes and bumps cache.epoch.
+    const sqlCountBeforeUpdate = executedSql.length;
+    await writeCommentMetaConfig(d1 as never, { ...initial, showBrowser: true });
+    expect(
+      executedSql.slice(sqlCountBeforeUpdate).filter((sql) => DDL_OR_WRITE_RE.test(sql)).length,
+    ).toBe(2);
+  });
+
+  test("server and SSR register matching table provenance rules and trace config fields", async () => {
+    const serverRules: unknown[] = [];
+    const ssrRules: unknown[] = [];
+
+    const kernel = createKernel();
+    const { sqlite, d1 } = setupDb();
+    await ensureCommentMetaTables(d1 as never);
+    sqlite.prepare("INSERT INTO entries (id, password_hash) VALUES (10, NULL)").run();
+    sqlite.prepare("INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved')").run();
+    sqlite
+      .prepare(
+        "INSERT INTO comment_client_meta (comment_id, os, browser, country, region, city, ip_display, created_at) VALUES (1, 'macOS', 'Chrome', 'JP', 'Tokyo', 'Shibuya', '203.0.113.*', '2026-01-01T00:00:00.000Z')",
+      )
+      .run();
+    sqlite
+      .prepare("INSERT INTO site_settings (key, value_json, is_public) VALUES (?, ?, 0)")
+      .run(COMMENT_META_SETTING_KEY, JSON.stringify(DEFAULT_COMMENT_META_CONFIG));
+
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    kernel.provide("cache", {
+      invalidateIsolate: () => {},
+      registerTableProvenance: (rule: unknown) => {
+        serverRules.push(rule);
+        return () => {};
+      },
+    } as never);
+    await kernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    expect(serverRules).toEqual([COMMENT_META_TABLE_PROVENANCE]);
+    expect(COMMENT_META_TABLE_PROVENANCE.publicColumns).toEqual([
+      "os",
+      "browser",
+      "country",
+      "region",
+      "city",
+    ]);
+
+    // Updating only ip_display (e.g. POST /purge-ips) must not invalidate public provenance tags.
+    resetProvenanceRegistry();
+    const disposeRule = registerTableProvenance(COMMENT_META_TABLE_PROVENANCE);
+    try {
+      const tracker = createWriteProvenanceTracker();
+      recordWriteForStatement(
+        "UPDATE comment_client_meta SET ip_display = NULL WHERE ip_display IS NOT NULL",
+        [],
+        null,
+        tracker,
+      );
+      expect([...tracker.mutatedTags]).toEqual([]);
+      expect([...tracker.structuralTables]).toEqual([]);
+    } finally {
+      disposeRule();
+      resetProvenanceRegistry();
+    }
+
+    // SSR plugin registers matching provenance rule when optional cache service is present.
+    let ssrBatchFn:
+      | ((ctx: { db: unknown; params: Record<string, unknown> }) => {
+          statements: unknown[];
+          parse: (
+            res: ReadonlyArray<{ results?: unknown[] }>,
+            state: Record<string, unknown>,
+          ) => void;
+        } | null)
+      | undefined;
+    const ssrKernel = createKernel();
+    ssrKernel.provide("ssr", {
+      extendPageBatch: (_page: string, fn: typeof ssrBatchFn) => {
+        ssrBatchFn = fn;
+        return () => {};
+      },
+      addSlot: () => () => {},
+    } as never);
+    ssrKernel.provide("cache", {
+      invalidateIsolate: () => {},
+      registerTableProvenance: (rule: unknown) => {
+        ssrRules.push(rule);
+        return () => {};
+      },
+    } as never);
+    await ssrKernel.mount(COMMENT_META_PLUGIN_ID, commentMetaSsrPlugin);
+    expect(ssrRules).toEqual([COMMENT_META_TABLE_PROVENANCE]);
+
+    // Field-level tracing replaces coarse setting:comment_meta.config with accessed fields.
+    const deps = new Set<string>();
+    const tracedDb = wrapD1ForReadTrace(d1 as unknown as D1Database, deps);
+    const cfg = await readCommentMetaConfig(tracedDb as never);
+    expect(cfg.locationGranularity).toBe("city");
+    expect(deps.has(`setting:${COMMENT_META_SETTING_KEY}`)).toBe(false);
+    expect(deps.has(`setting:${COMMENT_META_SETTING_KEY}.locationGranularity`)).toBe(true);
+    expect(deps.has(`setting:${COMMENT_META_SETTING_KEY}.adminIpMode`)).toBe(false);
+
+    const ssrDeps = new Set<string>();
+    const tracedSsrDb = wrapD1ForReadTrace(d1 as unknown as D1Database, ssrDeps);
+    const plan = ssrBatchFn!({
+      db: tracedSsrDb,
+      params: { subQuery: "10", bindArgs: [] },
+    })!;
+    const ssrRes = await tracedSsrDb.batch(plan.statements as never);
+    plan.parse(ssrRes, {});
+    expect(ssrDeps.has(`setting:${COMMENT_META_SETTING_KEY}`)).toBe(false);
+    expect(ssrDeps.has(`setting:${COMMENT_META_SETTING_KEY}.locationGranularity`)).toBe(true);
+    expect(ssrDeps.has(`setting:${COMMENT_META_SETTING_KEY}.showOs`)).toBe(true);
+    expect(ssrDeps.has(`setting:${COMMENT_META_SETTING_KEY}.showBrowser`)).toBe(true);
+    expect(ssrDeps.has(`setting:${COMMENT_META_SETTING_KEY}.adminIpMode`)).toBe(false);
+  });
+
+  test("degrades cleanly on D1 quota/read-only errors for admin routes and comment:after-create", async () => {
+    let readOnly = false;
+    const { sqlite, d1 } = setupDb({ isReadOnly: () => readOnly });
+    await ensureCommentMetaTables(d1 as never);
+    sqlite.prepare("INSERT INTO entries (id, password_hash) VALUES (10, NULL)").run();
+    sqlite.prepare("INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved')").run();
+
+    // Admin routes return 503 with X-Rin-Degraded: d1-write-quota on D1 write quota error.
+    const app = new Router();
+    app.use("*", async (c, next) => {
+      c.set("rawDb", d1);
+      c.set("user", { id: 1, role: "admin" });
+      await next();
+    });
+    app.route("/v1/admin/comment-meta", createCommentMetaRoutes() as never);
+
+    readOnly = true;
+    const putRes = await app.request("/v1/admin/comment-meta/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "Accept-Language": "en" },
+      body: JSON.stringify({
+        locationGranularity: "country",
+        showOs: true,
+        showBrowser: true,
+        adminIpMode: "off",
+      }),
+    });
+    expect(putRes.status).toBe(503);
+    expect(putRes.headers.get("X-Rin-Degraded")).toBe("d1-write-quota");
+
+    const purgeRes = await app.request("/v1/admin/comment-meta/purge-ips", {
+      method: "POST",
+      headers: { "Accept-Language": "en" },
+    });
+    expect(purgeRes.status).toBe(503);
+    expect(purgeRes.headers.get("X-Rin-Degraded")).toBe("d1-write-quota");
+
+    // comment:after-create logs warning and never crashes comment creation.
+    const kernel = createKernel();
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    const origWarn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    try {
+      await expect(
+        kernel.events.parallel("comment:after-create", {
+          db: d1 as never,
+          commentId: 1,
+          source: "public",
+          request: {
+            ip: "203.0.113.88",
+            headers: {
+              "sec-ch-ua-platform": '"macOS"',
+              "sec-ch-ua": '"Google Chrome";v="130"',
+            } as Record<string, string>,
+            cf: { country: "JP", region: "Tokyo", city: "Shibuya" },
+            header(name: string) {
+              return (this.headers as Record<string, string>)[name.toLowerCase()];
+            },
+          },
+        }),
+      ).resolves.toBeUndefined();
+      expect(warnings.length).toBeGreaterThan(0);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 });

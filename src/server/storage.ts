@@ -1,5 +1,6 @@
 import type { RinD1Database } from "@openrin/contracts";
-import { upsertSiteSettingsWithEpochBump } from "@openrin/core";
+import { isStoredJsonUnchanged, upsertSiteSettingsWithEpochBump } from "@openrin/core";
+import { getActiveReadTraceDeps, traceJsonSettingRead } from "@openrin/server/input-provenance";
 import {
   COMMENT_META_SETTING_KEY,
   type CommentMetaConfig,
@@ -13,8 +14,10 @@ export async function readCommentMetaConfig(db: RinD1Database): Promise<CommentM
     .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
     .bind(COMMENT_META_SETTING_KEY)
     .first<{ value_json?: string }>();
-  if (!row) return { ...DEFAULT_COMMENT_META_CONFIG };
-  return parseCommentMetaConfigJson(row.value_json);
+  const config = row
+    ? parseCommentMetaConfigJson(row.value_json)
+    : { ...DEFAULT_COMMENT_META_CONFIG };
+  return traceJsonSettingRead(COMMENT_META_SETTING_KEY, config, getActiveReadTraceDeps(db));
 }
 
 export async function writeCommentMetaConfig(
@@ -22,6 +25,13 @@ export async function writeCommentMetaConfig(
   input: CommentMetaConfig,
 ): Promise<CommentMetaConfig> {
   const normalized = normalizeCommentMetaConfig(input);
+  const prev = await db
+    .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+    .bind(COMMENT_META_SETTING_KEY)
+    .first<{ value_json?: string }>();
+  if (isStoredJsonUnchanged(prev?.value_json ?? undefined, normalized)) {
+    return normalized;
+  }
   await upsertSiteSettingsWithEpochBump(db as unknown as D1Database, [
     {
       key: COMMENT_META_SETTING_KEY,
