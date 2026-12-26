@@ -9,11 +9,21 @@ import {
   parseCommentMetaConfigJson,
 } from "../lib/types.ts";
 
+function isMissingSiteSettingsError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /no such table:\s*site_settings/i.test(msg);
+}
+
 export async function readCommentMetaConfig(db: RinD1Database): Promise<CommentMetaConfig> {
-  const row = await db
-    .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
-    .bind(COMMENT_META_SETTING_KEY)
-    .first<{ value_json?: string }>();
+  let row: { value_json?: string } | null = null;
+  try {
+    row = await db
+      .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+      .bind(COMMENT_META_SETTING_KEY)
+      .first<{ value_json?: string }>();
+  } catch (err) {
+    if (!isMissingSiteSettingsError(err)) throw err;
+  }
   const config = row
     ? parseCommentMetaConfigJson(row.value_json)
     : { ...DEFAULT_COMMENT_META_CONFIG };

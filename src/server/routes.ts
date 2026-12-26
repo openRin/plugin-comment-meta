@@ -1,6 +1,7 @@
 import { Router, type RouterContext } from "@openrin/contracts/router";
 import type { ServerEnv } from "@openrin/server";
 import { requirePermission } from "@openrin/server/auth";
+import { skipD1Bookmark } from "@openrin/server/d1-session";
 import {
   isD1ReadOnlyOrQuotaError,
   localizedErrorPayload,
@@ -12,6 +13,7 @@ import { registerCommentMetaServerErrors } from "./errors.ts";
 import { readCommentMetaConfig, writeCommentMetaConfig } from "./storage.ts";
 
 async function d1QuotaResponse(c: RouterContext<ServerEnv>) {
+  skipD1Bookmark(c);
   return c.json(
     await localizedErrorPayload(c, "SERVICE_UNAVAILABLE", "common.d1QuotaExceeded"),
     503,
