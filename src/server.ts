@@ -177,12 +177,19 @@ export const commentMetaServerPlugin = defineServerPlugin({
     ctx.on("comment:after-delete", async (payload) => {
       if (!payload.commentId) return;
       const targetDb = payload.db ?? dbService.raw;
-      await withCommentMetaSchema(targetDb, async () => {
+      if (!(await hasCommentMetaTable(targetDb))) return;
+      try {
         await targetDb
           .prepare("DELETE FROM comment_client_meta WHERE comment_id = ?")
           .bind(payload.commentId)
           .run();
-      });
+      } catch (err) {
+        if (isD1ReadOnlyOrQuotaError(err)) {
+          console.warn("[comment-meta] skipping metadata delete due to D1 quota/read-only:", err);
+          return;
+        }
+        throw err;
+      }
     });
 
     ctx.on("comment:after-batch", async (payload) => {
@@ -192,8 +199,9 @@ export const commentMetaServerPlugin = defineServerPlugin({
         ...new Set(payload.commentIds.filter((id) => Number.isInteger(id) && id > 0)),
       ];
       if (validIds.length === 0) return;
+      if (!(await hasCommentMetaTable(targetDb))) return;
       const chunks = chunkArray(validIds, 80);
-      await withCommentMetaSchema(targetDb, async () => {
+      try {
         for (const chunk of chunks) {
           const placeholders = chunk.map(() => "?").join(", ");
           await targetDb
@@ -201,7 +209,16 @@ export const commentMetaServerPlugin = defineServerPlugin({
             .bind(...chunk)
             .run();
         }
-      });
+      } catch (err) {
+        if (isD1ReadOnlyOrQuotaError(err)) {
+          console.warn(
+            "[comment-meta] skipping batch metadata delete due to D1 quota/read-only:",
+            err,
+          );
+          return;
+        }
+        throw err;
+      }
     });
   },
 });

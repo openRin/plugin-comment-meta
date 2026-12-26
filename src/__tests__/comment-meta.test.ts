@@ -699,6 +699,7 @@ describe("plugin-comment-meta", () => {
     });
     expect(putRes.status).toBe(503);
     expect(putRes.headers.get("X-Rin-Degraded")).toBe("d1-write-quota");
+    expect(putRes.headers.get("X-Rin-Skip-D1-Bookmark")).toBe("1");
 
     const purgeRes = await app.request("/v1/admin/comment-meta/purge-ips", {
       method: "POST",
@@ -706,6 +707,7 @@ describe("plugin-comment-meta", () => {
     });
     expect(purgeRes.status).toBe(503);
     expect(purgeRes.headers.get("X-Rin-Degraded")).toBe("d1-write-quota");
+    expect(purgeRes.headers.get("X-Rin-Skip-D1-Bookmark")).toBe("1");
 
     // comment:after-create logs warning and never crashes comment creation.
     const kernel = createKernel();
@@ -745,5 +747,98 @@ describe("plugin-comment-meta", () => {
     } finally {
       console.warn = origWarn;
     }
+  });
+
+  test("comment:after-delete and comment:after-batch skip missing table with zero DDL and degrade on D1 quota errors", async () => {
+    // Missing table: 0 DDL / 0 writes
+    const missingSql: string[] = [];
+    const { d1: missingDb } = setupDb({
+      executedSql: missingSql,
+      isReadOnly: () => true,
+    });
+    const missingKernel = createKernel();
+    missingKernel.provide("db", { raw: missingDb } as never);
+    missingKernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await missingKernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    await expect(
+      missingKernel.events.parallel("comment:after-delete", {
+        db: missingDb as never,
+        commentId: 1,
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      missingKernel.events.parallel("comment:after-batch", {
+        db: missingDb as never,
+        action: "delete",
+        commentIds: [1, 2, 3],
+      }),
+    ).resolves.toBeUndefined();
+    expect(missingSql.filter((sql) => DDL_OR_WRITE_RE.test(sql))).toEqual([]);
+
+    // Existing table + D1 write quota error: logs warning and does not throw
+    let readOnly = false;
+    const { sqlite, d1: quotaDb } = setupDb({ isReadOnly: () => readOnly });
+    await ensureCommentMetaTables(quotaDb as never);
+    sqlite.prepare("INSERT INTO entries (id, password_hash) VALUES (10, NULL)").run();
+    sqlite.prepare("INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved')").run();
+    readOnly = true;
+
+    const quotaKernel = createKernel();
+    quotaKernel.provide("db", { raw: quotaDb } as never);
+    quotaKernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await quotaKernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    const origWarn = console.warn;
+    const warnings: unknown[][] = [];
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args);
+    };
+    try {
+      await expect(
+        quotaKernel.events.parallel("comment:after-delete", {
+          db: quotaDb as never,
+          commentId: 1,
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        quotaKernel.events.parallel("comment:after-batch", {
+          db: quotaDb as never,
+          action: "delete",
+          commentIds: [1, 2],
+        }),
+      ).resolves.toBeUndefined();
+      expect(warnings.length).toBe(2);
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  test("GET /config returns default config when site_settings table is missing", async () => {
+    const emptySqlite = new Database(":memory:");
+    const emptyD1 = createD1FromSqlite(emptySqlite);
+
+    const app = new Router();
+    app.use("*", async (c, next) => {
+      c.set("rawDb", emptyD1);
+      c.set("user", { id: 1, role: "admin" });
+      await next();
+    });
+    app.route("/v1/admin/comment-meta", createCommentMetaRoutes() as never);
+
+    const res = await app.request("/v1/admin/comment-meta/config", {
+      method: "GET",
+      headers: { "Accept-Language": "en" },
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(DEFAULT_COMMENT_META_CONFIG);
   });
 });
