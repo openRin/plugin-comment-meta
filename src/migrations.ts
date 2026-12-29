@@ -26,8 +26,6 @@ export const COMMENT_META_MIGRATIONS: readonly PluginMigration[] = [
 
 const ensuredDbs = new WeakSet<object>();
 const inFlightEnsures = new WeakMap<object, Promise<void>>();
-const presentDbs = new WeakSet<object>();
-const inFlightTableChecks = new WeakMap<object, Promise<boolean>>();
 
 async function runEnsure(db: RinD1Database): Promise<void> {
   if (typeof db.batch === "function") {
@@ -38,7 +36,6 @@ async function runEnsure(db: RinD1Database): Promise<void> {
     }
   }
   ensuredDbs.add(db);
-  presentDbs.add(db);
 }
 
 export async function ensureCommentMetaTables(db: RinD1Database): Promise<void> {
@@ -52,32 +49,67 @@ export async function ensureCommentMetaTables(db: RinD1Database): Promise<void> 
   return task;
 }
 
-async function checkCommentMetaTable(db: RinD1Database): Promise<boolean> {
+/**
+ * Checks whether `comment_client_meta` exists using a read-only `sqlite_master`
+ * query. Callers handling per-request wrapped D1 bindings should prefer
+ * {@link createCommentMetaTableProbe} so existence checks are cached per mount
+ * / isolate instead of per wrapper object.
+ */
+export async function hasCommentMetaTable(db: RinD1Database): Promise<boolean> {
   const row = await db
     .prepare(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'comment_client_meta' LIMIT 1",
     )
     .first();
-  if (row) {
-    presentDbs.add(db);
-    return true;
-  }
-  return false;
+  return Boolean(row);
+}
+
+export interface CommentMetaTableProbe {
+  hasTable(db: RinD1Database): Promise<boolean>;
+  markPresent(): void;
+  markMissing(): void;
 }
 
 /**
- * Checks whether `comment_client_meta` exists using a read-only `sqlite_master`
- * query with positive `WeakSet` caching and single-flight coalescing.
+ * Creates a per-mount/isolate positive cache and single-flight probe for
+ * `comment_client_meta`. Keying on the mount lifecycle rather than the D1
+ * wrapper object avoids repeated `sqlite_master` round-trips when the host
+ * wraps D1 bindings in per-request session or provenance proxies.
  */
-export async function hasCommentMetaTable(db: RinD1Database): Promise<boolean> {
-  if (presentDbs.has(db) || ensuredDbs.has(db)) return true;
-  const existing = inFlightTableChecks.get(db);
-  if (existing) return existing;
-  const task = checkCommentMetaTable(db).finally(() => {
-    inFlightTableChecks.delete(db);
-  });
-  inFlightTableChecks.set(db, task);
-  return task;
+export function createCommentMetaTableProbe(): CommentMetaTableProbe {
+  let present = false;
+  let generation = 0;
+  let inFlight: Promise<boolean> | null = null;
+
+  return {
+    hasTable(db: RinD1Database) {
+      if (present) return Promise.resolve(true);
+      if (inFlight) return inFlight;
+      const genAtStart = generation;
+      const task = hasCommentMetaTable(db)
+        .then((exists) => {
+          if (exists && generation === genAtStart) {
+            present = true;
+            return true;
+          }
+          return present;
+        })
+        .finally(() => {
+          if (inFlight === task) {
+            inFlight = null;
+          }
+        });
+      inFlight = task;
+      return task;
+    },
+    markPresent() {
+      present = true;
+    },
+    markMissing() {
+      generation += 1;
+      present = false;
+    },
+  };
 }
 
 export function isMissingCommentMetaSchemaError(err: unknown): boolean {

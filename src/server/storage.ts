@@ -11,7 +11,7 @@ import {
 
 function isMissingSiteSettingsError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /no such table:\s*site_settings/i.test(msg);
+  return /no such table:\s*(?:main\.)?site_settings\b/i.test(msg);
 }
 
 export async function readCommentMetaConfig(db: RinD1Database): Promise<CommentMetaConfig> {
@@ -35,10 +35,15 @@ export async function writeCommentMetaConfig(
   input: CommentMetaConfig,
 ): Promise<CommentMetaConfig> {
   const normalized = normalizeCommentMetaConfig(input);
-  const prev = await db
-    .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
-    .bind(COMMENT_META_SETTING_KEY)
-    .first<{ value_json?: string }>();
+  let prev: { value_json?: string } | null = null;
+  try {
+    prev = await db
+      .prepare("SELECT value_json FROM site_settings WHERE key = ? LIMIT 1")
+      .bind(COMMENT_META_SETTING_KEY)
+      .first<{ value_json?: string }>();
+  } catch (err) {
+    if (!isMissingSiteSettingsError(err)) throw err;
+  }
   if (isStoredJsonUnchanged(prev?.value_json ?? undefined, normalized)) {
     return normalized;
   }

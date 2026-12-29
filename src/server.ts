@@ -17,7 +17,8 @@ import { parseClientDevice } from "./lib/ua-parser.ts";
 import {
   COMMENT_META_MIGRATIONS,
   COMMENT_META_OWNED_TABLES,
-  hasCommentMetaTable,
+  createCommentMetaTableProbe,
+  isMissingCommentMetaSchemaError,
   withCommentMetaSchema,
 } from "./migrations.ts";
 import { registerCommentMetaServerErrors } from "./server/errors.ts";
@@ -41,6 +42,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
     registerCommentMetaServerErrors();
     const dbService = ctx.require("db");
     const router = ctx.require("router");
+    const tableProbe = createCommentMetaTableProbe();
 
     ctx.onDispose(
       router.lazy("/v1/admin/comment-meta", () =>
@@ -76,6 +78,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
             .bind(payload.commentId, os, browser, country, region, city, ipDisplay, nowIso)
             .run();
         });
+        tableProbe.markPresent();
       } catch (err) {
         if (isD1ReadOnlyOrQuotaError(err)) {
           console.warn("[comment-meta] skipping metadata write due to D1 quota/read-only:", err);
@@ -101,7 +104,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
       ];
       if (uniqueIds.length === 0) return;
 
-      if (!(await hasCommentMetaTable(payload.db))) return;
+      if (!(await tableProbe.hasTable(payload.db))) return;
       const chunks = chunkArray(uniqueIds, 80);
       payload.statements.push(
         payload.db
@@ -177,13 +180,17 @@ export const commentMetaServerPlugin = defineServerPlugin({
     ctx.on("comment:after-delete", async (payload) => {
       if (!payload.commentId) return;
       const targetDb = payload.db ?? dbService.raw;
-      if (!(await hasCommentMetaTable(targetDb))) return;
+      if (!(await tableProbe.hasTable(targetDb))) return;
       try {
         await targetDb
           .prepare("DELETE FROM comment_client_meta WHERE comment_id = ?")
           .bind(payload.commentId)
           .run();
       } catch (err) {
+        if (isMissingCommentMetaSchemaError(err)) {
+          tableProbe.markMissing();
+          return;
+        }
         if (isD1ReadOnlyOrQuotaError(err)) {
           console.warn("[comment-meta] skipping metadata delete due to D1 quota/read-only:", err);
           return;
@@ -199,7 +206,7 @@ export const commentMetaServerPlugin = defineServerPlugin({
         ...new Set(payload.commentIds.filter((id) => Number.isInteger(id) && id > 0)),
       ];
       if (validIds.length === 0) return;
-      if (!(await hasCommentMetaTable(targetDb))) return;
+      if (!(await tableProbe.hasTable(targetDb))) return;
       const chunks = chunkArray(validIds, 80);
       try {
         for (const chunk of chunks) {
@@ -210,6 +217,10 @@ export const commentMetaServerPlugin = defineServerPlugin({
             .run();
         }
       } catch (err) {
+        if (isMissingCommentMetaSchemaError(err)) {
+          tableProbe.markMissing();
+          return;
+        }
         if (isD1ReadOnlyOrQuotaError(err)) {
           console.warn(
             "[comment-meta] skipping batch metadata delete due to D1 quota/read-only:",
