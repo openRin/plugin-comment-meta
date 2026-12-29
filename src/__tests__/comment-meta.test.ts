@@ -841,4 +841,186 @@ describe("plugin-comment-meta", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual(DEFAULT_COMMENT_META_CONFIG);
   });
+
+  test("per-request wrapped D1 sessions issue at most one sqlite_master RTT per mount and reset on dropped table", async () => {
+    const executedSql: string[] = [];
+    const { sqlite, d1 } = setupDb({ executedSql });
+    sqlite.exec(`
+      CREATE TABLE comment_client_meta (
+        comment_id INTEGER PRIMARY KEY NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+        os TEXT,
+        browser TEXT,
+        country TEXT,
+        region TEXT,
+        city TEXT,
+        ip_display TEXT,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO entries (id, password_hash) VALUES (10, NULL);
+      INSERT INTO comments (id, entry_id, status) VALUES (1, 10, 'approved'), (2, 10, 'approved');
+      INSERT INTO comment_client_meta (comment_id, os, browser, country, region, city, ip_display, created_at)
+      VALUES (1, 'macOS', 'Chrome', 'JP', 'Tokyo', 'Shibuya', '203.0.113.*', '2026-01-01T00:00:00.000Z');
+    `);
+
+    const wrapSession = () => ({
+      prepare: (sql: string) => d1.prepare(sql),
+      batch: (stmts: Array<{ all: () => Promise<{ results: unknown[] }> }>) => d1.batch(stmts),
+    });
+
+    const kernel = createKernel();
+    kernel.provide("db", { raw: d1 } as never);
+    kernel.provide("router", {
+      route: () => () => {},
+      use: () => () => {},
+      lazy: () => () => {},
+    } as never);
+    await kernel.mount(COMMENT_META_PLUGIN_ID, commentMetaServerPlugin);
+
+    // Concurrent calls with distinct wrapper objects coalesce to a single sqlite_master query.
+    await Promise.all([
+      kernel.events.serial("comments:hydrate-batch-plan", {
+        db: wrapSession() as never,
+        scope: "public",
+        commentIds: [1],
+        statements: [],
+        applyResults: [],
+      }),
+      kernel.events.serial("comments:hydrate-batch-plan", {
+        db: wrapSession() as never,
+        scope: "public",
+        commentIds: [1],
+        statements: [],
+        applyResults: [],
+      }),
+    ]);
+    expect(executedSql.filter((sql) => sql.includes("sqlite_master")).length).toBe(1);
+
+    // Subsequent wrapped sessions for hydrate, delete, and batch delete execute 0 sqlite_master queries.
+    const stmts: unknown[] = [];
+    await kernel.events.serial("comments:hydrate-batch-plan", {
+      db: wrapSession() as never,
+      scope: "public",
+      commentIds: [1],
+      statements: stmts,
+      applyResults: [],
+    });
+    expect(stmts.length).toBe(2);
+
+    await kernel.events.parallel("comment:after-delete", {
+      db: wrapSession() as never,
+      commentId: 1,
+    });
+    await kernel.events.parallel("comment:after-batch", {
+      db: wrapSession() as never,
+      action: "delete",
+      commentIds: [2],
+    });
+    expect(executedSql.filter((sql) => sql.includes("sqlite_master")).length).toBe(1);
+
+    // If the table is dropped later, delete catches missing schema and resets the probe.
+    sqlite.exec("DROP TABLE comment_client_meta");
+    await expect(
+      kernel.events.parallel("comment:after-delete", {
+        db: wrapSession() as never,
+        commentId: 1,
+      }),
+    ).resolves.toBeUndefined();
+
+    const afterDropStmts: unknown[] = [];
+    await kernel.events.serial("comments:hydrate-batch-plan", {
+      db: wrapSession() as never,
+      scope: "public",
+      commentIds: [1],
+      statements: afterDropStmts,
+      applyResults: [],
+    });
+    expect(afterDropStmts).toEqual([]);
+    expect(executedSql.filter((sql) => sql.includes("sqlite_master")).length).toBe(2);
+  });
+
+  test("writeCommentMetaConfig handles missing site_settings on pre-read and propagates non-schema errors", async () => {
+    const nextConfig: CommentMetaConfig = {
+      locationGranularity: "country",
+      showOs: true,
+      showBrowser: false,
+      adminIpMode: "masked",
+    };
+
+    // Pre-read throws missing site_settings (e.g. race before table creation): falls through to upsert.
+    const { sqlite, d1 } = setupDb();
+    let batchCalls = 0;
+    const racingDb = {
+      prepare(sql: string) {
+        const stmt = d1.prepare(sql);
+        if (sql.startsWith("SELECT value_json FROM site_settings")) {
+          return {
+            bind: (...args: unknown[]) => ({
+              ...stmt.bind(...args),
+              first: async () => {
+                throw new Error("D1_ERROR: no such table: main.site_settings");
+              },
+            }),
+          };
+        }
+        return stmt;
+      },
+      batch: async (stmts: Array<{ all: () => Promise<{ results: unknown[] }> }>) => {
+        batchCalls += 1;
+        return d1.batch(stmts);
+      },
+    };
+    const saved = await writeCommentMetaConfig(racingDb as never, nextConfig);
+    expect(saved).toEqual(nextConfig);
+    expect(batchCalls).toBe(1);
+    const stored = sqlite
+      .prepare("SELECT value_json FROM site_settings WHERE key = ?")
+      .get(COMMENT_META_SETTING_KEY) as { value_json: string } | null;
+    expect(JSON.parse(stored?.value_json ?? "{}")).toEqual(nextConfig);
+
+    // Genuinely missing site_settings on both read and write still rejects (no silent data loss).
+    const emptySqlite = new Database(":memory:");
+    const emptyD1 = createD1FromSqlite(emptySqlite);
+    await expect(writeCommentMetaConfig(emptyD1 as never, nextConfig)).rejects.toThrow(
+      /no such table:\s*site_settings/i,
+    );
+
+    // Non-schema error on pre-read propagates immediately without attempting upsert.
+    let errorBatchCalls = 0;
+    const failingDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("D1_ERROR: connection reset");
+          },
+        }),
+      }),
+      batch: async () => {
+        errorBatchCalls += 1;
+        return [];
+      },
+    };
+    await expect(writeCommentMetaConfig(failingDb as never, nextConfig)).rejects.toThrow(
+      "D1_ERROR: connection reset",
+    );
+    expect(errorBatchCalls).toBe(0);
+
+    // Missing unrelated table error on pre-read also propagates without attempting upsert.
+    const otherTableDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => {
+            throw new Error("no such table: unrelated_table");
+          },
+        }),
+      }),
+      batch: async () => {
+        errorBatchCalls += 1;
+        return [];
+      },
+    };
+    await expect(writeCommentMetaConfig(otherTableDb as never, nextConfig)).rejects.toThrow(
+      "no such table: unrelated_table",
+    );
+    expect(errorBatchCalls).toBe(0);
+  });
 });
